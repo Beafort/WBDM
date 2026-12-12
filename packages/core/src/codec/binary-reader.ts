@@ -21,10 +21,8 @@ export class BinaryReader {
 
   readString(): string {
     const length = this.readUInt16LE();
-    console.log('String length prefix:', length);
 
     const bytes = this.readBytes(length);
-    console.log('Bytes read:', bytes.length);
 
     return new TextDecoder().decode(bytes);
   }

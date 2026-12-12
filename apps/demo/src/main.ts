@@ -10,47 +10,45 @@ import {
 } from 'wbdm';
 import './style.css';
 
-const recordButton = document.querySelector<HTMLButtonElement>('#record')!;
-const stopButton = document.querySelector<HTMLButtonElement>('#stop')!;
-const input = document.querySelector<HTMLInputElement>('#recording')!;
-const clearButton = document.querySelector<HTMLButtonElement>('#clear')!;
-const canvas = document.querySelector<HTMLCanvasElement>('#whiteboard')!;
-const timeDisplay = document.querySelector<HTMLSpanElement>('#timestamp')!;
-const scrubber = document.querySelector<HTMLInputElement>('#scrubber')!;
-const toolSelector = document.querySelector<HTMLSelectElement>('#tool')!;
-const textEditor = document.querySelector<HTMLTextAreaElement>('#text-editor')!;
-const micButton = document.querySelector<HTMLButtonElement>('#mic')!;
-let talking = false;
-function setTalking(on: boolean) {
-  if (!recorder) return;
-  talking = on;
-  if (on) recorder.startTalking();
-  else void recorder.stopTalking();
-  micButton.textContent = on ? '🔴 Mic on' : '🎙 Mic off';
-}
+const $ = <T extends HTMLElement>(sel: string) => document.querySelector<T>(sel)!;
+const canvas = $<HTMLCanvasElement>('#whiteboard');
+const recordButton = $<HTMLButtonElement>('#record');
+const stopButton = $<HTMLButtonElement>('#stop');
+const micButton = $<HTMLButtonElement>('#mic');
+const playButton = $<HTMLButtonElement>('#play');
+const clearButton = $<HTMLButtonElement>('#clear');
+const input = $<HTMLInputElement>('#recording');
+const scrubber = $<HTMLInputElement>('#scrubber');
+const timeDisplay = $<HTMLSpanElement>('#timestamp');
+const toolSelector = $<HTMLSelectElement>('#tool');
+const textEditor = $<HTMLTextAreaElement>('#text-editor');
 
+// ---------- state ----------
+const whiteboard = new WbCanvas(canvas);
+let recorder: Recorder | undefined;
+let player: Player | undefined;
+let fileHandle: FileSystemFileHandle | undefined;
+let micStream: MediaStream | undefined;
+let starting = false;
+let talking = false;
+
+// ---------- text editor overlay ----------
 const editor: WbTextEditor = {
   open(position, content, style, onChange, onFinish) {
     const rect = canvas.getBoundingClientRect();
-
     textEditor.value = content;
     textEditor.hidden = false;
     textEditor.style.display = 'block';
-
     textEditor.style.left = `${rect.left + window.scrollX + position.x}px`;
     textEditor.style.top = `${rect.top + window.scrollY + position.y}px`;
-
     textEditor.style.width = `${style.width}px`;
     textEditor.style.height = `${style.height}px`;
     textEditor.style.fontSize = `${style.fontSize}px`;
     textEditor.style.lineHeight = `${style.fontSize * 1.2}px`;
-
     textEditor.oninput = () => onChange(textEditor.value);
     textEditor.onblur = () => onFinish();
-
     requestAnimationFrame(() => textEditor.focus());
   },
-
   close() {
     textEditor.oninput = null;
     textEditor.onblur = null;
@@ -59,128 +57,211 @@ const editor: WbTextEditor = {
   },
 };
 
-const whiteboard = new WbCanvas(canvas);
-let player: Player | undefined;
-let recorder: Recorder | undefined;
-let file: FileSystemFileHandle | undefined;
-let micStream: MediaStream | undefined;
-
-const penTool = new WbPenTool(whiteboard, recorder);
-const textTool = new WbTextTool(whiteboard, recorder, editor);
-
-const tools = {
-  pen: penTool,
-  text: textTool,
-};
+// ---------- tools ----------
+const penTool = new WbPenTool(whiteboard, undefined);
+const textTool = new WbTextTool(whiteboard, undefined, editor);
+const tools: Record<string, WbTool> = { pen: penTool, text: textTool };
 let activeTool: WbTool = penTool;
 
 toolSelector.addEventListener('change', () => {
   activeTool.cancel?.();
-
-  activeTool = tools[toolSelector.value as keyof typeof tools];
+  activeTool = tools[toolSelector.value] ?? penTool;
 });
-recordButton.addEventListener('click', async () => {
-  if (recorder) return;
-  try {
-    micStream = await navigator.mediaDevices.getUserMedia({
-      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
-    });
-  } catch (err) {
-    alert('Microphone access is required to record.');
-    return;
-  }
-  const root = await navigator.storage.getDirectory();
-  file = await root.getFileHandle('recording.wbdm', {
-    create: true,
-  });
-  const writable = await file.createWritable();
 
-  const sink: Sink = {
-    async write(bytes: Uint8Array) {
-      const buffer = new Uint8Array(bytes);
-      return writable.write(buffer);
-    },
-
-    close() {
-      return writable.close();
-    },
-  };
-
-  const r = new Recorder(sink, micStream);
-  await r.start();
+function attachRecorder(r: Recorder | undefined) {
   recorder = r;
   penTool.setRecorder(r);
   textTool.setRecorder(r);
-  console.log('Recording started');
+}
+
+// Drawing is allowed while recording, or when no recording is loaded for playback.
+const canDraw = () => !!recorder || !player;
+
+canvas.addEventListener('pointerdown', (e) => {
+  if (!canDraw()) return;
+  e.preventDefault();
+  canvas.setPointerCapture(e.pointerId);
+  activeTool.pointerDown({ x: e.offsetX, y: e.offsetY });
 });
+canvas.addEventListener('pointermove', (e) => {
+  if (canDraw()) activeTool.pointerMove({ x: e.offsetX, y: e.offsetY });
+});
+canvas.addEventListener('pointerup', (e) => {
+  if (canDraw()) activeTool.pointerUp({ x: e.offsetX, y: e.offsetY });
+});
+canvas.addEventListener('pointercancel', () => activeTool.cancel?.());
+
+// ---------- UI ----------
+function refreshUI() {
+  const recording = !!recorder;
+  const busy = recording || starting;
+  recordButton.disabled = busy;
+  stopButton.disabled = !recording;
+  micButton.disabled = !recording;
+  micButton.textContent = talking ? '🔴 Mic on' : '🎙 Mic off';
+  clearButton.disabled = busy;
+  input.disabled = busy;
+  playButton.disabled = !player || recording;
+  playButton.textContent = player?.playing ? '⏸ Pause' : '▶ Play';
+  scrubber.disabled = !player || recording;
+}
+
+const formatTime = (ms: number) => {
+  const s = Math.floor(ms / 1000);
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+};
+
+window.addEventListener('beforeunload', (e) => {
+  if (recorder) e.preventDefault(); // an unfinished recording would be lost
+});
+
+// ---------- recording ----------
+recordButton.addEventListener('click', async () => {
+  if (recorder || starting) return;
+  starting = true;
+  refreshUI();
+
+  let stream: MediaStream | undefined;
+  let writable: FileSystemWritableFileStream | undefined;
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        channelCount: 1,
+        autoGainControl: true,
+        echoCancellation: true,
+        noiseSuppression: true,
+      },
+    });
+
+    // start from a clean board so the recording contains everything on screen
+    unloadPlayer();
+    whiteboard.clear();
+
+    const root = await navigator.storage.getDirectory();
+    fileHandle = await root.getFileHandle('recording.wbdm', { create: true });
+    writable = await fileHandle.createWritable(); // truncates any previous recording
+
+    const w = writable;
+    const sink: Sink = {
+      write: (bytes: Uint8Array) => w.write(new Uint8Array(bytes)),
+      close: () => w.close(),
+    };
+
+    const r = new Recorder(sink, stream);
+    await r.start();
+    micStream = stream;
+    attachRecorder(r);
+  } catch (err) {
+    console.error(err);
+    stream?.getTracks().forEach((t) => t.stop());
+    await writable?.abort().catch(() => {});
+    alert('Could not start recording. Microphone access is required.');
+  } finally {
+    starting = false;
+    refreshUI();
+  }
+});
+
 stopButton.addEventListener('click', async () => {
-  if (!recorder || !file) return;
-  activeTool.cancel?.();
   const r = recorder;
-  recorder = undefined;
-  penTool.setRecorder(undefined);
-  textTool.setRecorder(undefined);
-  await r.stop();
+  const handle = fileHandle;
+  if (!r || !handle) return;
 
-  const recordedFile = await file.getFile();
-  const url = URL.createObjectURL(recordedFile);
+  activeTool.cancel?.(); // let the tool finish an in-progress stroke/text first
+  attachRecorder(undefined); // nothing may write after this point
+  talking = false;
+  refreshUI();
 
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = 'recording.wbdm';
-  link.click();
+  await r.stop(); // stops audio, flushes the queue, closes the sink
+  micStream?.getTracks().forEach((t) => t.stop()); // release the mic indicator
+  micStream = undefined;
 
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  const recorded = await handle.getFile();
+  download(recorded, 'recording.wbdm');
+  loadPlayer(new Uint8Array(await recorded.arrayBuffer())); // review it right away
 });
-scrubber.addEventListener('input', () => player?.seek(Number(scrubber.value)));
-input.addEventListener('change', async () => {
-  const file = input.files?.[0];
-  if (!file) return;
-  player?.pause();
-  whiteboard.clear();
-  const bytes = new Uint8Array(await file.arrayBuffer());
+
+micButton.addEventListener('click', () => {
+  if (!recorder) return;
+  talking = !talking;
+  if (talking) recorder.startTalking();
+  else void recorder.stopTalking();
+  refreshUI();
+});
+
+function download(file: File, name: string) {
+  const url = URL.createObjectURL(file);
+  Object.assign(document.createElement('a'), { href: url, download: name }).click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+// ---------- playback ----------
+function unloadPlayer() {
+  player?.destroy(); // frees the AudioContext and decoded audio
+  player = undefined;
+  scrubber.max = '0';
+  scrubber.value = '0';
+  timeDisplay.textContent = formatTime(0);
+}
+
+function loadPlayer(bytes: Uint8Array<ArrayBuffer>): boolean {
   let next: Player;
   try {
     next = new Player(bytes);
-  } catch (err) {
+  } catch {
     alert('Not a valid .wbdm file');
-    return;
+    return false; // leave the current state untouched
   }
-  player?.pause();
+
+  unloadPlayer();
   whiteboard.clear();
   player = next;
-  scrubber.max = String(player.duration);
+
+  scrubber.max = String(next.duration);
   scrubber.value = '0';
-  player.onReset(() => whiteboard.clear());
-  player.onEvent((e) => whiteboard.apply(e));
-  player.onTick((pos) => {
+  timeDisplay.textContent = `${formatTime(0)} / ${formatTime(next.duration)}`;
+
+  next.onReset(() => whiteboard.clear());
+  next.onEvent((e) => whiteboard.apply(e));
+  next.onTick((pos) => {
     whiteboard.draw();
-    scrubber.value = pos.toString();
-    timeDisplay.textContent = formatTime(pos);
+    scrubber.value = String(pos);
+    timeDisplay.textContent = `${formatTime(pos)} / ${formatTime(next.duration)}`;
   });
-
-  player.start();
-});
-function formatTime(ms: number) {
-  const s = Math.floor(ms / 1000);
-  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+  next.onStateChange(refreshUI);
+  refreshUI();
+  return true;
 }
-canvas.addEventListener('pointerdown', (e: PointerEvent) => {
-  e.preventDefault();
-  canvas.setPointerCapture(e.pointerId);
-  activeTool?.pointerDown({ x: e.offsetX, y: e.offsetY });
+
+input.addEventListener('change', async () => {
+  const f = input.files?.[0];
+  if (!f) return;
+  loadPlayer(new Uint8Array(await f.arrayBuffer()));
 });
 
-canvas.addEventListener('pointermove', (e) => {
-  activeTool?.pointerMove({ x: e.offsetX, y: e.offsetY });
+playButton.addEventListener('click', () => {
+  if (!player) return;
+  if (player.playing) player.pause();
+  else player.start(); // from a click, so the AudioContext is allowed to start
 });
 
-canvas.addEventListener('pointerup', (e) => {
-  activeTool?.pointerUp({ x: e.offsetX, y: e.offsetY });
+// Pause while dragging so audio doesn't stutter, then resume on release.
+let resumeAfterScrub = false;
+scrubber.addEventListener('pointerdown', () => {
+  resumeAfterScrub = !!player?.playing;
+  player?.pause();
+});
+scrubber.addEventListener('input', () => player?.seek(Number(scrubber.value)));
+scrubber.addEventListener('change', () => {
+  if (resumeAfterScrub) player?.start();
+  resumeAfterScrub = false;
 });
 
-canvas.addEventListener('pointercancel', () => {
-  activeTool?.cancel?.();
+clearButton.addEventListener('click', () => {
+  unloadPlayer();
+  whiteboard.clear();
+  input.value = '';
+  refreshUI();
 });
-clearButton.addEventListener('click', () => whiteboard.clear());
-micButton.addEventListener('click', () => setTalking(!talking));
+
+refreshUI();

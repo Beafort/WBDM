@@ -4,6 +4,8 @@
   "description": "",
   "main": "index.js",
   "scripts": {
+    "build": "pnpm --filter wbdm build",
+    "demo": "pnpm --filter demo dev",
     "test": "echo \"Error: no test specified\" && exit 1"
   },
   "keywords": [],

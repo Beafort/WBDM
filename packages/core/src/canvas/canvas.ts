@@ -64,10 +64,12 @@ export class WbCanvas {
       this.ctx.restore();
     }
   }
+
   clear() {
     this.elements.clear();
     this.draw();
   }
+
   hitTest(x: number, y: number): WbElement | undefined {
     const elements = [...this.elements.values()].reverse();
 
